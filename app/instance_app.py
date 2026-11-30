@@ -158,12 +158,30 @@ def create_app(
             raise Conflict(f"peer returned {r.status_code}: {detail}")
         return data
 
+    def peer_call_raw(method: str, path: str, payload=None, timeout=3.0):
+        """Like peer_call but returns (status, body) so the caller can inspect
+        structured 4xx responses (config diffs, stale confirmations...)."""
+        if not peer:
+            raise PeerUnavailable("PEER_BASE_URL is not configured")
+        try:
+            with httpx.Client(base_url=peer, timeout=timeout) as client:
+                r = client.request(method, path, json=payload)
+        except httpx.HTTPError as exc:
+            raise PeerUnavailable(f"peer {peer} unreachable: {exc}") from exc
+        try:
+            data = r.json()
+        except ValueError:
+            data = {"detail": r.text}
+        return r.status_code, data
+
     # ---- error handling --------------------------------------------------
     @app.exception_handler(NumberingError)
     async def numbering_error(_request: Request, exc: NumberingError):
+        detail = {"code": getattr(exc, "code", "error"), "message": str(exc)}
+        detail.update(getattr(exc, "payload", None) or {})
         return JSONResponse(
             status_code=getattr(exc, "http_status", 409),
-            content={"detail": {"code": getattr(exc, "code", "error"), "message": str(exc)}},
+            content={"detail": detail},
         )
 
     @app.exception_handler(OperationalError)
@@ -183,18 +201,173 @@ def create_app(
             return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
         return {"ok": True, "site": site, "role": role}
 
-    @app.get("/api/config", summary="Current numbering configuration")
+    @app.get("/api/config", summary="Pending and active numbering configuration")
     def get_config():
         with db.read_tx(eng) as conn:
             cfg = numbering.load_config(conn)
-            return {"site": site, "role": role, "config": cfg.as_dict() if cfg else None}
+            return {
+                "site": site,
+                "role": role,
+                "state": numbering.config_state(conn),
+                "config": cfg.as_dict() if cfg else None,
+                "pending": numbering.pending_config(conn),
+                "locked_hash": numbering.locked_hash(conn),
+            }
 
-    @app.post("/api/config", summary="Set the total range and the legacy reserve")
+    @app.post("/api/config", summary="Save the pending range layout (does not enable issuing yet)")
     def set_config(body: ConfigureRange):
         result = run_mutation(
             lambda conn: numbering.configure(
                 conn, body.lo, body.hi, body.reserve, site=site
             )
+        )
+        return {"site": site, **result}
+
+    @app.post(
+        "/api/range/verify",
+        summary="Cross-check the pending range with the peer and lock it on both sites",
+    )
+    def verify_range():
+        """First-use enablement, phase 1: both sites must lock the same layout.
+
+        Compares this site's pending layout with the peer's.  On a match both
+        sites lock the layout (state ``locked``); on a mismatch the response
+        lists the differing fields and nothing stays locked, so the operator
+        can correct the pending config and retry.
+        """
+        info = run_mutation(lambda conn: numbering.begin_verify(conn, site=site))
+        if info.get("already"):
+            return {"site": site, **info}
+        pending = info["pending"]
+        digest = info["hash"]
+        layout = {"lo": pending["lo"], "hi": pending["hi"], "reserve": pending["reserve"]}
+        try:
+            st, data = peer_call_raw("POST", "/internal/range/verify", layout)
+        except PeerUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "peer_unavailable",
+                    "message": f"cannot cross-check while the peer is unreachable: {exc}; "
+                               "the pending range stays unlocked, retry after relink",
+                    "state": info["state"],
+                },
+            )
+        if st == 200:
+            out = run_mutation(
+                lambda conn: numbering.complete_verify(conn, digest, site=site)
+            )
+            return {"site": site, "match": True, **out, "peer": data}
+        detail = data.get("detail") if isinstance(data, dict) else {}
+        if isinstance(detail, dict) and detail.get("code") == "config_mismatch":
+            # The peer reported the mismatch from its point of view; flip it
+            # so "local" is this site and list the differing fields.
+            peer_layout = detail.get("local_config") or {}
+            diffs = [
+                {"field": f, "local": layout[f], "peer": peer_layout.get(f)}
+                for f in ("lo", "hi", "reserve")
+                if peer_layout.get(f) != layout[f]
+            ]
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "config_mismatch",
+                    "message": "pending range differs from the peer; nothing is locked — "
+                               "correct the pending config on either site and verify again",
+                    "differences": diffs,
+                    "local": {"state": info["state"], **layout},
+                    "peer": peer_layout or None,
+                },
+            )
+        if isinstance(detail, dict) and detail.get("code") == "not_configured":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "peer_not_configured",
+                    "message": "the peer has no pending range yet; save lo/hi/reserve "
+                               "on both sites, then verify",
+                },
+            )
+        raise Conflict(f"peer returned {st}: {detail or data}")
+
+    @app.post(
+        "/api/range/activate",
+        summary="Confirm the locked range on this site; goes active once both sites confirm",
+    )
+    def activate_range():
+        """First-use enablement, phase 2: confirm the locked layout.
+
+        Both sites must confirm the *same* locked layout.  The first site to
+        confirm stays ``confirmed`` (pending activation) until the peer
+        confirms; the second confirmation activates the range on both sites.
+        A confirmation that reaches a site whose pending config changed during
+        the cross-check is stale and activates nothing.  If the peer is
+        unreachable this site stays ``confirmed`` and the call can be retried.
+        """
+        conf = run_mutation(lambda conn: numbering.confirm_local(conn, site=site))
+        if conf["state"] == "active":
+            return {"site": site, **conf}
+        digest = conf["hash"]
+        try:
+            st, data = peer_call_raw("POST", "/internal/range/activate",
+                                     {"hash": digest})
+        except PeerUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "activation_pending",
+                    "message": f"this site confirmed the locked range but the peer is "
+                               f"unreachable: {exc}; the range stays pending activation, "
+                               "retry after relink",
+                    "state": "confirmed",
+                    "hash": digest,
+                },
+            )
+        if st == 200 and data.get("activated"):
+            out = run_mutation(lambda conn: numbering.complete_activate(conn, site=site))
+            return {"site": site, **out, "peer": data}
+        if st == 200:
+            # Peer locked the same layout but has not confirmed yet.
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "site": site,
+                    "state": "confirmed",
+                    "waiting": "peer_confirmation",
+                    "message": "this site confirmed; the range activates once the peer "
+                               "confirms the same locked layout (POST /api/range/activate "
+                               "on the peer)",
+                    "peer": data,
+                },
+            )
+        detail = data.get("detail") if isinstance(data, dict) else data
+        if isinstance(detail, dict) and detail.get("code") == "stale_confirmation":
+            # The peer no longer has this layout locked (its pending config
+            # changed during the cross-check): our confirmation is stale too.
+            run_mutation(
+                lambda conn: numbering.reset_to_pending(
+                    conn, site=site, reason=str(detail.get("message"))
+                )
+            )
+        raise HTTPException(status_code=st if isinstance(st, int) else 409, detail=detail)
+
+    @app.post(
+        "/internal/range/verify",
+        summary="[internal] Peer asks this site to lock the same pending layout",
+    )
+    def internal_verify_range(payload: dict = Body(...)):
+        result = run_mutation(
+            lambda conn: numbering.apply_peer_verify(conn, payload, site=site)
+        )
+        return {"site": site, **result}
+
+    @app.post(
+        "/internal/range/activate",
+        summary="[internal] Peer confirmed the locked range; activate if this site confirmed too",
+    )
+    def internal_activate_range(payload: dict = Body(...)):
+        result = run_mutation(
+            lambda conn: numbering.apply_peer_activate(conn, payload, site=site)
         )
         return {"site": site, **result}
 
@@ -215,7 +388,7 @@ def create_app(
         result = run_mutation(
             lambda conn: numbering.publish(
                 conn,
-                numbering.require_config(conn),
+                numbering.require_active_config(conn),
                 site=site,
                 title=body.title,
                 client_ref=ref,
@@ -246,7 +419,7 @@ def create_app(
     def seal():
         result = run_mutation(
             lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
+                conn, numbering.require_active_config(conn), site=site, control=control
             )
         )
         return {
@@ -261,7 +434,7 @@ def create_app(
     def internal_accept_tail(payload: dict = Body(...)):
         result = run_mutation(
             lambda conn: numbering.apply_tail(
-                conn, numbering.require_config(conn), payload, site=site, control=control
+                conn, numbering.require_active_config(conn), payload, site=site, control=control
             )
         )
         return {"site": site, **result}
@@ -306,7 +479,7 @@ def create_app(
             )
         seal_result = run_mutation(
             lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
+                conn, numbering.require_active_config(conn), site=site, control=control
             )
         )
         tail = seal_result.tail
@@ -408,7 +581,7 @@ def create_app(
             return {"site": site, "sealed": True, "tail": None, "message": "nothing to hand over"}
         accepted = run_mutation(
             lambda conn: numbering.apply_tail(
-                conn, numbering.require_config(conn), tail, site=site, control=control
+                conn, numbering.require_active_config(conn), tail, site=site, control=control
             )
         )
         return {"site": site, "sealed": True, "tail": tail, "accepted": accepted}
@@ -425,7 +598,7 @@ def create_app(
             )
         seal_result = run_mutation(
             lambda conn: numbering.seal_legacy(
-                conn, numbering.require_config(conn), site=site, control=control
+                conn, numbering.require_active_config(conn), site=site, control=control
             )
         )
         cfg = None

@@ -142,10 +142,21 @@ class Report:
 
 
 def setup_range(old, new, lo, hi, reserve, report):
+    """Configure *and activate* the range through the two-phase protocol."""
     for name, h in (("old", old), ("new", new)):
         status, body = h.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve})
-        report.check(status == 200, f"{name}: configure range {lo}..{hi}, reserve {reserve}",
+        report.check(status == 200 and body.get("state") == "pending",
+                     f"{name}: save pending range {lo}..{hi}, reserve {reserve}",
                      json.dumps(body))
+    status, body = old.post("/api/range/verify")
+    report.check(status == 200 and body.get("match") is True,
+                 "cross-check locks the same range on both sites", json.dumps(body))
+    status, body = old.post("/api/range/activate")
+    report.check(status == 202 and body.get("state") == "confirmed",
+                 "old confirms first and waits for the peer", json.dumps(body))
+    status, body = new.post("/api/range/activate")
+    report.check(status == 200 and body.get("state") == "active",
+                 "new confirms; the range is active on both sites", json.dumps(body))
 
 
 def publish(h, title, ref=None):
@@ -160,8 +171,99 @@ def ser(body):
 
 
 # ---------------------------------------------------------------------------
+def drill_activation(old, new, ctl, report, lo, hi, reserve):
+    """First-use enablement: mismatch diff, stale confirmation, link-down retry,
+    and issuing after a restart with the peer down."""
+    print("\n== Drill 1: first-use activation (mismatch / stale confirm / link down)")
+
+    # -- 1a. mismatched reserve: the cross-check lists the difference and
+    #        nothing can be issued on either site.
+    old.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve})
+    new.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve - 10})
+    st, body = old.post("/api/range/verify")
+    detail = body.get("detail", {})
+    diffs = detail.get("differences", [])
+    report.check(st == 409 and detail.get("code") == "config_mismatch",
+                 "mismatched reserve is rejected by the cross-check", json.dumps(body))
+    report.check(diffs == [{"field": "reserve", "local": reserve, "peer": reserve - 10}],
+                 "the diff names the field and both values", json.dumps(diffs))
+    st, body = publish(old, "blocked-old")
+    report.check(st == 409 and body["detail"]["code"] == "range_not_active",
+                 "old cannot issue before activation")
+    st, body = publish(new, "blocked-new")
+    report.check(st == 409 and body["detail"]["code"] == "range_not_active",
+                 "new cannot issue before activation")
+
+    # -- 1b. operator fixes the unlocked pending config and verifies again.
+    st, body = new.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve})
+    report.check(st == 200 and body.get("state") == "pending",
+                 "unlocked pending config can be corrected")
+    st, body = old.post("/api/range/verify")
+    report.check(st == 200 and body.get("match") is True,
+                 "cross-check passes after the fix; both sites locked")
+
+    # -- 1c. one site changes its pending config during the cross-check; the
+    #        peer's late confirmation must not activate the changed range.
+    st, body = old.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve - 20})
+    report.check(st == 200 and body.get("state") == "pending",
+                 "old changes its pending config mid-check")
+    st, body = new.post("/api/range/activate")
+    report.check(st == 409 and body.get("detail", {}).get("code") == "stale_confirmation",
+                 "late confirmation for the old layout is stale", json.dumps(body))
+    _, ost = old.get("/api/status")
+    _, nst = new.get("/api/status")
+    report.check(ost["config_state"] == "pending" and nst["config_state"] == "pending",
+                 "nothing was activated by the stale confirmation")
+    st, body = publish(new, "blocked-stale")
+    report.check(st == 409 and body["detail"]["code"] == "range_not_active",
+                 "new still cannot issue")
+
+    # -- 1d. re-align, verify, then drop the link mid-activation.
+    new.post("/api/config", {"lo": lo, "hi": hi, "reserve": reserve - 20})
+    st, _ = old.post("/api/range/verify")
+    report.check(st == 200, "cross-check passes on the realigned layout")
+    ctl.stop_app("new")
+    st, body = old.post("/api/range/activate")
+    report.check(st == 503 and body.get("detail", {}).get("code") == "activation_pending",
+                 "confirming with the peer down keeps the range pending", json.dumps(body))
+    _, ost = old.get("/api/status")
+    report.check(ost["config_state"] == "confirmed",
+                 "old keeps its confirmation while the peer is down")
+    st, body = publish(old, "blocked-down")
+    report.check(st == 409 and body["detail"]["code"] == "range_not_active",
+                 "old still cannot issue while only confirmed")
+
+    # -- 1e. relink and retry: the unconfirmed side stayed locked, both confirm.
+    ctl.start_app("new")
+    wait_url(new)
+    _, nst = new.get("/api/status")
+    report.check(nst["config_state"] == "locked",
+                 "new kept the locked (unconfirmed) layout across the outage")
+    st, body = old.post("/api/range/activate")
+    report.check(st == 202, "old's retried confirmation waits for the peer")
+    st, body = new.post("/api/range/activate")
+    report.check(st == 200 and body.get("state") == "active",
+                 "new's confirmation activates the range on both sites")
+    _, ost = old.get("/api/status")
+    report.check(ost["config_state"] == "active", "old is active too")
+
+    # -- 1f. once active, a site issues with the peer down, even after a restart.
+    st, b = publish(old, "active-0")
+    report.check(st == 201 and ser(b) == lo, f"old issued {lo} once active")
+    ctl.stop_app("new")
+    ctl.restart_app("old")
+    wait_url(old)
+    st, b = publish(old, "active-1")
+    report.check(st == 201 and ser(b) == lo + 1,
+                 "old restarted with the peer down and still issued", json.dumps(b))
+    ctl.start_app("new")
+    wait_url(new)
+    st, b = publish(new, "active-new")
+    report.check(st == 201 and ser(b) == lo + reserve - 20,
+                 "new issues segment-external numbers of the activated layout",
+                 json.dumps(b))
 def drill_basic(old, new, report, lo, hi, reserve):
-    print("\n== Drill 1: both ends publish with the link up")
+    print("\n== Drill 2: both ends publish with the link up")
     for i in range(3):
         st, b = publish(old, f"old-{i}")
         report.check(st == 201 and ser(b) == lo + i, f"old issued {lo + i}", json.dumps(b))
@@ -172,7 +274,7 @@ def drill_basic(old, new, report, lo, hi, reserve):
 
 
 def drill_disconnect(old, new, ctl, report, lo, hi, reserve):
-    print("\n== Drill 2: link down - old uses reserved low-to-high, new uses segment-external")
+    print("\n== Drill 3: link down - old uses reserved low-to-high, new uses segment-external")
     ctl.stop_app("new")
     wait_url(old)
     got = [ser(publish(old, f"dc-old-{i}")[1]) for i in range(3)]
@@ -188,7 +290,7 @@ def drill_disconnect(old, new, ctl, report, lo, hi, reserve):
 
 
 def drill_seal_interleaved(old, new, report, lo, hi, reserve):
-    print("\n== Drill 3: seal interleaves with legacy writes; committed serials win")
+    print("\n== Drill 4: seal interleaves with legacy writes; committed serials win")
     def post(i):
         return publish(old, f"race-{i}")[0]
 
@@ -215,7 +317,7 @@ def drill_seal_interleaved(old, new, report, lo, hi, reserve):
 
 
 def drill_handover(old, new, ctl, report, lo, hi, reserve,
-                   title="Drill 4: seal after failed delivery, foreign issuing continues, retry on relink"):
+                   title="Drill 5: seal after failed delivery, foreign issuing continues, retry on relink"):
     print(f"\n== {title}")
     ctl.stop_app("new")
     st, body = old.post("/api/handover")
@@ -255,7 +357,7 @@ def drill_handover(old, new, ctl, report, lo, hi, reserve,
 
 
 def drill_restart(old, new, ctl, report, lo, hi, reserve):
-    print("\n== Drill 5: restart either end, then retry the hand-over")
+    print("\n== Drill 6: restart either end, then retry the hand-over")
     # Seal without delivering (peer down), restart both, then retry.
     ctl.stop_app("new")
     st, body = old.post("/api/handover")
@@ -288,7 +390,7 @@ def populated_prelude(old, new, ctl, report, lo, hi, reserve):
     for i in range(2):
         publish(new, f"pre-new-{i}")
     drill_handover(old, new, ctl, report, lo, hi, reserve,
-                   title="Drill 6: hand-over on populated databases")
+                   title="Drill 7: hand-over on populated databases")
 
 
 def verify_unique(old, new, report, lo, hi):
@@ -337,7 +439,7 @@ def main():
     old, new = Http(args.old), Http(args.new)
     ctl = Ctl(args.ctl, lab=args.lab)
 
-    def fresh_space():
+    def fresh_space(setup=True):
         """Every drill starts from an empty numbering space so checks are exact."""
         for s in ("old", "new"):
             try:
@@ -347,20 +449,24 @@ def main():
         ctl.reset()
         wait_url(old)
         wait_url(new)
-        setup_range(old, new, args.lo, args.hi, args.reserve, report)
+        if setup:
+            setup_range(old, new, args.lo, args.hi, args.reserve, report)
 
-    # (title, drill, reset-before?)  -- drills that count rows have to start
-    # from a known-empty space; the last drill deliberately runs on a space
-    # populated by the preceding one.
+    # (title, drill, reset-before?, activate-range?)  -- drills that count rows
+    # have to start from a known-empty space; the activation drill drives the
+    # enablement protocol itself, so it starts unconfigured; the last drill
+    # deliberately runs on a space populated by the preceding one.
     drills = [
-        ("both ends publish", lambda: drill_basic(old, new, report, args.lo, args.hi, args.reserve), True),
-        ("disconnect", lambda: drill_disconnect(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
-        ("seal interleaving", lambda: drill_seal_interleaved(old, new, report, args.lo, args.hi, args.reserve), True),
-        ("hand-over", lambda: drill_handover(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
-        ("restart", lambda: drill_restart(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
+        ("first-use activation",
+         lambda: drill_activation(old, new, ctl, report, args.lo, args.hi, args.reserve), True, False),
+        ("both ends publish", lambda: drill_basic(old, new, report, args.lo, args.hi, args.reserve), True, True),
+        ("disconnect", lambda: drill_disconnect(old, new, ctl, report, args.lo, args.hi, args.reserve), True, True),
+        ("seal interleaving", lambda: drill_seal_interleaved(old, new, report, args.lo, args.hi, args.reserve), True, True),
+        ("hand-over", lambda: drill_handover(old, new, ctl, report, args.lo, args.hi, args.reserve), True, True),
+        ("restart", lambda: drill_restart(old, new, ctl, report, args.lo, args.hi, args.reserve), True, True),
         ("hand-over on populated databases",
-         lambda: populated_prelude(old, new, ctl, report, args.lo, args.hi, args.reserve), True),
-        ("uniqueness", lambda: verify_unique(old, new, report, args.lo, args.hi), False),
+         lambda: populated_prelude(old, new, ctl, report, args.lo, args.hi, args.reserve), True, True),
+        ("uniqueness", lambda: verify_unique(old, new, report, args.lo, args.hi), False, False),
     ]
 
     report = Report()
@@ -370,16 +476,16 @@ def main():
         wait_url(old)
         wait_url(new)
         if args.fresh:
-            for _, fn, reset in drills:
+            for _, fn, reset, setup in drills:
                 if reset:
-                    fresh_space()
+                    fresh_space(setup=setup)
                 fn()
         else:
             ctl.reset()
             wait_url(old)
             wait_url(new)
             setup_range(old, new, args.lo, args.hi, args.reserve, report)
-            for _, fn in drills:
+            for _, fn, *_ in drills:
                 fn()
     finally:
         for s in ("old", "new"):

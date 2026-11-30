@@ -1,32 +1,67 @@
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
 
-== Drill 1: both ends publish with the link up
-  [PASS] old issued 1000  ({"site": "old", "serial": 1000, "title": "old-0", "client_ref": "auto:798fe4b87325464fa2f56fa72e1543cc", "idempotent_replay": false})
-  [PASS] old issued 1001  ({"site": "old", "serial": 1001, "title": "old-1", "client_ref": "auto:39746b7b0bbc4d65aba1511ebb27b62c", "idempotent_replay": false})
-  [PASS] old issued 1002  ({"site": "old", "serial": 1002, "title": "old-2", "client_ref": "auto:7d480f3c2bd6475c8f4b87eaa1c5a4b8", "idempotent_replay": false})
-  [PASS] new issued segment-external 1050  ({"site": "new", "serial": 1050, "title": "new-0", "client_ref": "auto:a1dc20a567a24846b7fa5e9f2732d23f", "idempotent_replay": false})
-  [PASS] new issued segment-external 1051  ({"site": "new", "serial": 1051, "title": "new-1", "client_ref": "auto:c8bbeadad4bb4533881f7c46a6f37600", "idempotent_replay": false})
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+== Drill 1: first-use activation (mismatch / stale confirm / link down)
+  [PASS] mismatched reserve is rejected by the cross-check  ({"detail": {"code": "config_mismatch", "message": "pending range differs from the peer; nothing is locked \u2014 correct the pending config on either site and verify again", "differences": [{"field": "reserve", "local": 50, "peer": 40}], "local": {"state": "pending", "lo": 1000, "hi": 1099, "reserve": 50}, "peer": {"lo": 1000, "hi": 1099, "reserve": 40}}})
+  [PASS] the diff names the field and both values  ([{"field": "reserve", "local": 50, "peer": 40}])
+  [PASS] old cannot issue before activation
+  [PASS] new cannot issue before activation
+  [PASS] unlocked pending config can be corrected
+  [PASS] cross-check passes after the fix; both sites locked
+  [PASS] old changes its pending config mid-check
+  [PASS] late confirmation for the old layout is stale  ({"detail": {"code": "stale_confirmation", "message": "stale confirmation for hash fd0ef644979e5b5f: this site is 'pending' with no matching locked range; the pending config may have changed during the cross-check \u2014 re-verify and confirm again"}})
+  [PASS] nothing was activated by the stale confirmation
+  [PASS] new still cannot issue
+  [PASS] cross-check passes on the realigned layout
+  [PASS] confirming with the peer down keeps the range pending  ({"detail": {"code": "activation_pending", "message": "this site confirmed the locked range but the peer is unreachable: peer http://127.0.0.1:9102 unreachable: [Errno 111] Connection refused; the range stays pending activation, retry after relink", "state": "confirmed", "hash": "cee55ec944569624"}})
+  [PASS] old keeps its confirmation while the peer is down
+  [PASS] old still cannot issue while only confirmed
+  [PASS] new kept the locked (unconfirmed) layout across the outage
+  [PASS] old's retried confirmation waits for the peer
+  [PASS] new's confirmation activates the range on both sites
+  [PASS] old is active too
+  [PASS] old issued 1000 once active
+  [PASS] old restarted with the peer down and still issued  ({"site": "old", "serial": 1001, "title": "active-1", "client_ref": "auto:c013de5841b6420cbf3e1ac9c1cdf21d", "idempotent_replay": false})
+  [PASS] new issues segment-external numbers of the activated layout  ({"site": "new", "serial": 1030, "title": "active-new", "client_ref": "auto:3ac2979494df4411a9ba2634f72abbe5", "idempotent_replay": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
 
-== Drill 2: link down - old uses reserved low-to-high, new uses segment-external
+== Drill 2: both ends publish with the link up
+  [PASS] old issued 1000  ({"site": "old", "serial": 1000, "title": "old-0", "client_ref": "auto:937c68ffd58a4bc29f69d1469eca6d60", "idempotent_replay": false})
+  [PASS] old issued 1001  ({"site": "old", "serial": 1001, "title": "old-1", "client_ref": "auto:63367e75d9b0494c9a069912f78e4f1a", "idempotent_replay": false})
+  [PASS] old issued 1002  ({"site": "old", "serial": 1002, "title": "old-2", "client_ref": "auto:372c47e8e06c4564a39664ea10df448b", "idempotent_replay": false})
+  [PASS] new issued segment-external 1050  ({"site": "new", "serial": 1050, "title": "new-0", "client_ref": "auto:fdf2c3fba72347d1aee19c422c5d9318", "idempotent_replay": false})
+  [PASS] new issued segment-external 1051  ({"site": "new", "serial": 1051, "title": "new-1", "client_ref": "auto:f7c83864e8354196bf91c75c0f336284", "idempotent_replay": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
+
+== Drill 3: link down - old uses reserved low-to-high, new uses segment-external
   [PASS] old issued [1000, 1001, 1002] while new was down
   [PASS] new issued [1050, 1051, 1052] while old was down
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
 
-== Drill 3: seal interleaves with legacy writes; committed serials win
-  [PASS] old reported sealed  ({"site": "old", "sealed": true, "already": false, "ceiling": 1020, "tail": {"lo": 1021, "hi": 1049, "ceiling": 1020}})
-  [PASS] ceiling 1020 equals highest committed 1020
-  [PASS] 21 publishes committed, 21 rows in db
+== Drill 4: seal interleaves with legacy writes; committed serials win
+  [PASS] old reported sealed  ({"site": "old", "sealed": true, "already": false, "ceiling": 1019, "tail": {"lo": 1020, "hi": 1049, "ceiling": 1019}})
+  [PASS] ceiling 1019 equals highest committed 1019
+  [PASS] 20 publishes committed, 20 rows in db
   [PASS] only 201/409 outcomes  ([201, 409])
-  [PASS] tail starts at ceiling+1 (1021..1049)
+  [PASS] tail starts at ceiling+1 (1020..1049)
   [PASS] old refuses to issue after sealing  ({"detail": {"code": "no_numbers_available", "message": "legacy range is sealed; this site issues no more numbers"}})
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
 
-== Drill 4: seal after failed delivery, foreign issuing continues, retry on relink
+== Drill 5: seal after failed delivery, foreign issuing continues, retry on relink
   [PASS] hand-over reports pending while peer is down  ({"detail": {"code": "handover_pending", "message": "legacy range is sealed at 999; tail 1000..1049 is not delivered yet: peer http://127.0.0.1:9102 unreachable: [Errno 111] Connection refused", "sealed": true, "ceiling": 999, "tail": {"lo": 1000, "hi": 1049, "ceiling": 999}}})
   [PASS] old is sealed with a pending tail
   [PASS] new's next number 1050 is segment-external while tail is pending
@@ -36,18 +71,24 @@
   [PASS] new issues the unused tail numbers [1000, 1001]
   [PASS] repeating the hand-over is a no-op
   [PASS] pull-style retry from the new site is a no-op
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
 
-== Drill 5: restart either end, then retry the hand-over
+== Drill 6: restart either end, then retry the hand-over
   [PASS] seal delivered as pending while peer down
   [PASS] old retained sealed+pending state across restart
   [PASS] hand-over retried after restart  ({"site": "old", "sealed": true, "ceiling": 999, "tail": {"lo": 1000, "hi": 1049, "ceiling": 999}, "delivered": true, "peer": {"site": "new", "accepted": true, "tail": {"lo": 1000, "hi": 1049, "ceiling": 999}, "already": false}})
-  [PASS] new resumed at tail number 1000 after restart  ({"site": "new", "serial": 1000, "title": "post-restart", "client_ref": "auto:7ab54dfad60140028a997ef4d4f7abfa", "idempotent_replay": false})
-  [PASS] old: configure range 1000..1099, reserve 50  ({"site": "old", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
-  [PASS] new: configure range 1000..1099, reserve 50  ({"site": "new", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "already": false})
+  [PASS] new resumed at tail number 1000 after restart  ({"site": "new", "serial": 1000, "title": "post-restart", "client_ref": "auto:9fffee4740c94aa38d55da4d9f43bc25", "idempotent_replay": false})
+  [PASS] old: save pending range 1000..1099, reserve 50  ({"site": "old", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] new: save pending range 1000..1099, reserve 50  ({"site": "new", "state": "pending", "pending": {"lo": 1000, "hi": 1099, "reserve": 50, "version": 1}, "already": false})
+  [PASS] cross-check locks the same range on both sites  ({"site": "old", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f", "peer": {"site": "new", "match": true, "state": "locked", "hash": "fd0ef644979e5b5f"}})
+  [PASS] old confirms first and waits for the peer  ({"site": "old", "state": "confirmed", "waiting": "peer_confirmation", "message": "this site confirmed; the range activates once the peer confirms the same locked layout (POST /api/range/activate on the peer)", "peer": {"site": "new", "activated": false, "reason": "awaiting_local_confirmation", "state": "locked"}})
+  [PASS] new confirms; the range is active on both sites  ({"site": "new", "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}, "peer": {"site": "old", "activated": true, "state": "active", "config": {"lo": 1000, "hi": 1099, "reserve": 50, "reserve_end": 1049, "foreign_lo": 1050}}})
 
-== Drill 6: hand-over on populated databases
+== Drill 7: hand-over on populated databases
   [PASS] hand-over reports pending while peer is down  ({"detail": {"code": "handover_pending", "message": "legacy range is sealed at 1002; tail 1003..1049 is not delivered yet: peer http://127.0.0.1:9102 unreachable: [Errno 111] Connection refused", "sealed": true, "ceiling": 1002, "tail": {"lo": 1003, "hi": 1049, "ceiling": 1002}}})
   [PASS] old is sealed with a pending tail
   [PASS] new's next number 1052 is segment-external while tail is pending
@@ -67,4 +108,4 @@
   [PASS] every old serial <= sealed ceiling 1002
   [PASS] every serial inside the configured range 1000..1099
 
-54/54 checks passed
+93/93 checks passed

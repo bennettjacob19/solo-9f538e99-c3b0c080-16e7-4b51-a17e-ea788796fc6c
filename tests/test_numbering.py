@@ -3,6 +3,12 @@
 Every test uses a fresh pair of PostgreSQL clusters and uvicorn instances (see
 tests/harness.py), so "restart", "disconnect" and "relink" are real process and
 connection failures rather than mocks.
+
+The range must be *activated* before first use: both sites save the same
+pending layout, cross-check it (POST /api/range/verify) and each confirm it
+(POST /api/range/activate).  Most tests use the ``sites`` fixture, which runs
+that whole protocol; the activation protocol itself is covered by dedicated
+tests using the unconfigured ``pair`` fixture.
 """
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ import time
 
 import httpx
 import pytest
+from sqlalchemy import create_engine, text
 
 from tests.harness import Lab
 
@@ -28,14 +35,10 @@ def lab():
         lab.stop()
 
 
-@pytest.fixture()
-def sites(lab):
-    """Fresh numbering space on both sites for each test."""
+def reset_pair(lab):
+    """Drop both databases and restart both app servers (fresh schema)."""
     for site in (lab.old, lab.new):
         pg = lab.pg_old if site is lab.old else lab.pg_new
-        # Dropping the schema is much faster than recreating the clusters.
-        from sqlalchemy import create_engine, text
-
         e = create_engine(pg.url())
         with e.begin() as c:
             c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
@@ -43,10 +46,50 @@ def sites(lab):
         # Tables are re-created by init_schema on the app start below.
         site.stop()
         site.start()
-        with site.client() as c:
-            r = c.post("/api/config", json={"lo": LO, "hi": HI, "reserve": RESERVE})
-            assert r.status_code == 200, r.text
-    yield lab.old, lab.new
+
+
+def configure(site, lo, hi, reserve):
+    with site.client() as c:
+        r = c.post("/api/config", json={"lo": lo, "hi": hi, "reserve": reserve})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def activate_range(old, new, lo=LO, hi=HI, reserve=RESERVE):
+    """Run the full first-use enablement protocol on both sites."""
+    for site in (old, new):
+        body = configure(site, lo, hi, reserve)
+        assert body["state"] == "pending", body
+    with old.client() as c:
+        r = c.post("/api/range/verify")
+        assert r.status_code == 200, r.text
+        assert r.json()["match"] is True
+        # First confirmation: this site waits for the peer.
+        r = c.post("/api/range/activate")
+        assert r.status_code == 202, r.text
+        assert r.json()["state"] == "confirmed"
+    with new.client() as c:
+        # Second confirmation activates the range on both sites.
+        r = c.post("/api/range/activate")
+        assert r.status_code == 200, r.text
+        assert r.json()["state"] == "active"
+    assert status(old)["config_state"] == "active"
+    assert status(new)["config_state"] == "active"
+
+
+@pytest.fixture()
+def pair(lab):
+    """Fresh databases on both sites, nothing configured yet."""
+    reset_pair(lab)
+    return lab.old, lab.new
+
+
+@pytest.fixture()
+def sites(pair):
+    """Fresh, fully activated numbering space on both sites."""
+    old, new = pair
+    activate_range(old, new)
+    return old, new
 
 
 def publish(site, title, client_ref=None):
@@ -62,6 +105,201 @@ def status(site):
         return c.get("/api/status").json()
 
 
+# ---------------------------------------------------------------------------
+# First-use enablement (the fix for duplicate serials across the two sites)
+# ---------------------------------------------------------------------------
+
+def test_pending_range_cannot_publish_or_seal(pair):
+    """A saved-but-not-activated range issues nothing and cannot be sealed."""
+    old, new = pair
+    body = configure(old, LO, HI, RESERVE)
+    assert body["state"] == "pending"
+
+    r = publish(old, "too-early")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "range_not_active"
+    with old.client() as c:
+        r = c.post("/api/seal")
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "range_not_active"
+        r = c.post("/api/handover")
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "range_not_active"
+        # Confirming before any cross-check is rejected too.
+        r = c.post("/api/range/activate")
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "range_not_verified"
+
+
+def test_verify_requires_pending_config_on_both_sites(pair):
+    old, new = pair
+    configure(old, LO, HI, RESERVE)
+    with old.client() as c:
+        r = c.post("/api/range/verify")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "peer_not_configured"
+    assert status(old)["config_state"] == "pending"
+
+
+def test_mismatched_reserve_lists_differences_and_blocks_issuing(pair):
+    """The reported bug: the two sites typed different reserves.  The
+    cross-check must fail with a field-level diff, nothing may be issued, and
+    after correcting the unlocked config the range activates cleanly."""
+    old, new = pair
+    configure(old, LO, HI, 50)
+    configure(new, LO, HI, 40)  # operator typo on the new site
+
+    with old.client() as c:
+        r = c.post("/api/range/verify")
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "config_mismatch"
+    assert detail["differences"] == [{"field": "reserve", "local": 50, "peer": 40}]
+    assert detail["local"]["reserve"] == 50 and detail["peer"]["reserve"] == 40
+
+    # Neither side can issue or seal while the layouts disagree.
+    for site in (old, new):
+        r = publish(site, "blocked")
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "range_not_active"
+    assert status(old)["config_state"] == "pending"
+    assert status(new)["config_state"] == "pending"
+
+    # The operator corrects the (unlocked) pending config and retries.
+    configure(new, LO, HI, 50)
+    with old.client() as c:
+        r = c.post("/api/range/verify")
+        assert r.status_code == 200, r.text
+        assert r.json()["match"] is True
+    with old.client() as c:
+        assert c.post("/api/range/activate").status_code == 202
+    with new.client() as c:
+        r = c.post("/api/range/activate")
+        assert r.status_code == 200 and r.json()["state"] == "active"
+
+    assert publish(old, "o0").json()["serial"] == LO
+    assert publish(new, "n0").json()["serial"] == FOREIGN_LO
+    # And the old bug is gone: the issued sets are disjoint by construction.
+    assert status(old)["next_serial"] == LO + 1
+    assert status(new)["next_serial"] == FOREIGN_LO + 1
+
+
+def test_activation_needs_a_confirmation_on_each_site(pair):
+    old, new = pair
+    configure(old, LO, HI, RESERVE)
+    configure(new, LO, HI, RESERVE)
+    with old.client() as c:
+        assert c.post("/api/range/verify").status_code == 200
+
+    # First confirmation: acknowledged but the range is not active yet.
+    with old.client() as c:
+        r = c.post("/api/range/activate")
+    assert r.status_code == 202
+    assert r.json()["waiting"] == "peer_confirmation"
+    assert status(old)["config_state"] == "confirmed"
+    assert status(new)["config_state"] == "locked"
+    # Even the confirmed site may not issue before the peer confirms.
+    assert publish(old, "x").status_code == 409
+    assert publish(new, "x").status_code == 409
+
+    # Second confirmation activates both sites.
+    with new.client() as c:
+        r = c.post("/api/range/activate")
+    assert r.status_code == 200 and r.json()["state"] == "active"
+    assert status(old)["config_state"] == "active"
+    assert status(new)["config_state"] == "active"
+    assert publish(old, "o0").json()["serial"] == LO
+    assert publish(new, "n0").json()["serial"] == FOREIGN_LO
+
+
+def test_stale_confirmation_does_not_activate_changed_range(pair):
+    """One site changes its pending config during the cross-check; the peer's
+    late confirmation must not activate the changed range."""
+    old, new = pair
+    configure(old, LO, HI, 50)
+    configure(new, LO, HI, 50)
+    with old.client() as c:
+        assert c.post("/api/range/verify").status_code == 200
+    assert status(new)["config_state"] == "locked"
+
+    # The old site changes its pending layout mid-protocol.
+    configure(old, LO, HI, 40)
+    assert status(old)["config_state"] == "pending"
+
+    # The new site's confirmation (for the old layout) arrives late.
+    with new.client() as c:
+        r = c.post("/api/range/activate")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "stale_confirmation"
+
+    # Nothing was activated on either site; neither can issue.
+    assert status(old)["config_state"] == "pending"
+    assert status(new)["config_state"] == "pending"
+    for site in (old, new):
+        r = publish(site, "blocked")
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "range_not_active"
+
+    # Re-align and run the protocol again: now it activates.
+    configure(new, LO, HI, 40)
+    with old.client() as c:
+        assert c.post("/api/range/verify").status_code == 200
+        assert c.post("/api/range/activate").status_code == 202
+    with new.client() as c:
+        assert c.post("/api/range/activate").json()["state"] == "active"
+    assert publish(old, "o0").json()["serial"] == LO
+    assert publish(new, "n0").json()["serial"] == LO + 40  # foreign_lo of the new layout
+
+
+def test_activation_survives_link_down_and_retries(pair):
+    """Link drops mid-activation: the unconfirmed side stays pending, and the
+    confirmed side simply retries after relink."""
+    old, new = pair
+    configure(old, LO, HI, RESERVE)
+    configure(new, LO, HI, RESERVE)
+    with old.client() as c:
+        assert c.post("/api/range/verify").status_code == 200
+
+    new.stop()  # link down before the old site confirms
+    with old.client() as c:
+        r = c.post("/api/range/activate")
+    assert r.status_code == 503
+    assert r.json()["detail"]["code"] == "activation_pending"
+    # The old site keeps its confirmation; the range is still not active.
+    assert status(old)["config_state"] == "confirmed"
+    assert publish(old, "x").status_code == 409
+
+    new.start()  # relink; the new site is still locked, not confirmed
+    assert status(new)["config_state"] == "locked"
+    with old.client() as c:
+        r = c.post("/api/range/activate")  # retry: peer has not confirmed yet
+    assert r.status_code == 202
+    assert status(old)["config_state"] == "confirmed"
+    with new.client() as c:
+        r = c.post("/api/range/activate")
+    assert r.status_code == 200 and r.json()["state"] == "active"
+    assert status(old)["config_state"] == "active"
+    assert publish(old, "o0").json()["serial"] == LO
+    assert publish(new, "n0").json()["serial"] == FOREIGN_LO
+
+
+def test_activated_site_restarts_and_publishes_without_peer(sites):
+    """Once active, a site issues numbers with the peer down, even across a
+    restart of itself."""
+    old, new = sites
+    assert publish(old, "o0").json()["serial"] == LO
+    new.stop()              # peer down
+    old.stop(); old.start()  # and this site restarts while the peer is down
+    r = publish(old, "o1")
+    assert r.status_code == 201 and r.json()["serial"] == LO + 1
+    new.start()
+    assert publish(new, "n0").json()["serial"] == FOREIGN_LO
+
+
+# ---------------------------------------------------------------------------
+# Issuing, sealing and hand-over (pre-existing protocol, now on active ranges)
+# ---------------------------------------------------------------------------
+
 def test_both_sites_start_with_healthy_docs_page(sites):
     old, new = sites
     for site, role in ((old, "old"), (new, "new")):
@@ -71,6 +309,11 @@ def test_both_sites_start_with_healthy_docs_page(sites):
             assert docs.status_code == 200
             assert "/api/releases" in docs.text
             assert c.get("/openapi.json").status_code == 200
+            # The activation operations are exposed through Swagger (/swagger).
+            spec = c.get("/openapi.json").json()
+            assert "/api/range/verify" in spec["paths"]
+            assert "/api/range/activate" in spec["paths"]
+            assert c.get("/swagger").status_code == 200
 
 
 def test_legacy_issues_in_reserved_prefix_new_issues_foreign(sites):
@@ -280,12 +523,6 @@ def test_restart_new_site_after_tail_accepted_keeps_issuing_tail(sites):
 def test_no_numbers_available_is_refused(sites):
     """Exhausting the available range yields a clean 409, never a duplicate."""
     old, new = sites
-    # Shrink the space for this test by exhausting the foreign range: set a
-    # tiny range on a third, dedicated configuration is not possible per test,
-    # so use the tail + foreign of this pair and fill them through the API.
-    # Instead verify the legacy side refusal at exhaustion using a dedicated
-    # range via direct DB configuration is out of scope here; cover the
-    # foreign-exhaustion path by issuing everything available.
     with old.client() as c:
         assert c.post("/api/handover").status_code == 200
     total = HI - LO + 1
@@ -315,7 +552,6 @@ def test_idempotency_key_returns_same_serial_on_retry(sites):
 
 def test_unconfigured_site_refuses_to_publish(lab):
     """A site with no range configured returns not_configured, not a crash."""
-    # Use a fresh lab pair that has not been configured.
     from tests.harness import Lab as _Lab
 
     other = _Lab().start()
@@ -330,19 +566,11 @@ def test_unconfigured_site_refuses_to_publish(lab):
 def test_reserve_zero_means_new_site_only(lab):
     """reserve=0: the legacy site has no numbers at all; the new site owns all."""
     from tests.harness import Lab as _Lab
-    from sqlalchemy import create_engine, text
 
     other = _Lab().start()
     try:
-        for site in (other.old, other.new):
-            pg = other.pg_old if site is other.old else other.pg_new
-            e = create_engine(pg.url())
-            with e.begin() as c:
-                c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
-            e.dispose()
-            site.stop(); site.start()
-            r = site.client().post("/api/config", json={"lo": 5, "hi": 9, "reserve": 0})
-            assert r.status_code == 200, r.text
+        reset_pair(other)
+        activate_range(other.old, other.new, lo=5, hi=9, reserve=0)
         r = httpx.post(other.old.base_url + "/api/releases", json={"title": "x"})
         assert r.status_code == 409
         assert r.json()["detail"]["code"] == "no_numbers_available"
@@ -359,20 +587,11 @@ def test_full_reserve_has_nothing_to_hand_over(lab):
     """reserve == range size: the new site owns nothing until the tail is handed
     over; after sealing, the entire unused remainder goes across."""
     from tests.harness import Lab as _Lab
-    from sqlalchemy import create_engine, text
 
     other = _Lab().start()
     try:
-        for site in (other.old, other.new):
-            pg = other.pg_old if site is other.old else other.pg_new
-            e = create_engine(pg.url())
-            with e.begin() as c:
-                c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
-            e.dispose()
-            site.stop(); site.start()
-            assert site.client().post(
-                "/api/config", json={"lo": 1, "hi": 10, "reserve": 10}
-            ).status_code == 200
+        reset_pair(other)
+        activate_range(other.old, other.new, lo=1, hi=10, reserve=10)
         # No segment-external numbers exist.
         r = httpx.post(other.new.base_url + "/api/releases", json={"title": "x"})
         assert r.status_code == 409
@@ -394,50 +613,33 @@ def test_full_reserve_has_nothing_to_hand_over(lab):
         other.stop()
 
 
-def test_handover_rejects_range_mismatch_between_sites(lab):
-    from tests.harness import Lab as _Lab
-    from sqlalchemy import create_engine, text
-
-    other = _Lab().start()
-    try:
-        for site, args in ((other.old, {"lo": 1, "hi": 20, "reserve": 5}),
-                           (other.new, {"lo": 1, "hi": 20, "reserve": 6})):
-            pg = other.pg_old if site is other.old else other.pg_new
-            e = create_engine(pg.url())
-            with e.begin() as c:
-                c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
-            e.dispose()
-            site.stop(); site.start()
-            assert site.client().post("/api/config", json=args).status_code == 200
-        r = httpx.post(other.old.base_url + "/api/handover")
-        assert r.status_code == 409
-        assert "range mismatch" in r.json()["detail"]["message"]
-        # The old site is sealed (safe) but nothing was accepted by the new
-        # site: it can only issue its own segment-external numbers.
-        assert httpx.post(other.new.base_url + "/api/releases",
-                          json={"title": "x"}).json()["serial"] == 7
-    finally:
-        other.stop()
+def test_handover_still_defends_against_config_mismatch(sites):
+    """Belt and braces: even after activation, a hand-over carrying a foreign
+    layout is rejected by the receiving site."""
+    old, new = sites
+    publish(old, "o0")
+    with new.client() as c:
+        r = c.put("/internal/tail", json={
+            "lo": LO + 1, "hi": RESERVE_END, "ceiling": LO,
+            "config": {"lo": LO, "hi": HI, "reserve": RESERVE + 1},
+        })
+    assert r.status_code == 409
+    assert "range mismatch" in r.json()["detail"]["message"]
+    # The real hand-over with the matching layout still works.
+    with old.client() as c:
+        assert c.post("/api/handover").status_code == 200
+    assert publish(new, "n0").json()["serial"] == LO + 1
 
 
 def test_sealed_with_no_tail_is_notified_to_new_site(lab):
     """If the legacy site used every reserved number, there is no tail; the new
     site still learns the old site is sealed (and if it is down, retry works)."""
     from tests.harness import Lab as _Lab
-    from sqlalchemy import create_engine, text
 
     other = _Lab().start()
     try:
-        for site in (other.old, other.new):
-            pg = other.pg_old if site is other.old else other.pg_new
-            e = create_engine(pg.url())
-            with e.begin() as c:
-                c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
-            e.dispose()
-            site.stop(); site.start()
-            assert site.client().post(
-                "/api/config", json={"lo": 1, "hi": 10, "reserve": 5}
-            ).status_code == 200
+        reset_pair(other)
+        activate_range(other.old, other.new, lo=1, hi=10, reserve=5)
         for i in range(5):  # use up the entire reserved prefix
             assert httpx.post(other.old.base_url + "/api/releases",
                               json={"title": f"o{i}"}).json()["serial"] == 1 + i
@@ -463,20 +665,11 @@ def test_handover_after_partial_foreign_issuance_never_reuses(lab):
     """New site issues foreign numbers before and after hand-over; the tail is
     interleaved without ever colliding with already-issued numbers."""
     from tests.harness import Lab as _Lab
-    from sqlalchemy import create_engine, text
 
     other = _Lab().start()
     try:
-        for site in (other.old, other.new):
-            pg = other.pg_old if site is other.old else other.pg_new
-            e = create_engine(pg.url())
-            with e.begin() as c:
-                c.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
-            e.dispose()
-            site.stop(); site.start()
-            assert site.client().post(
-                "/api/config", json={"lo": 100, "hi": 120, "reserve": 10}
-            ).status_code == 200
+        reset_pair(other)
+        activate_range(other.old, other.new, lo=100, hi=120, reserve=10)
         assert httpx.post(other.old.base_url + "/api/releases",
                           json={"title": "o0"}).json()["serial"] == 100
         assert httpx.post(other.new.base_url + "/api/releases",
@@ -500,7 +693,8 @@ def test_docs_and_events_journal(sites):
         assert c.post("/api/handover").status_code == 200
     with old.client() as c:
         kinds = [e["kind"] for e in c.get("/api/events").json()["events"]]
-    assert "configure" in kinds and "seal_legacy" in kinds and "tail_acked" in kinds
+    assert "configure_pending" in kinds and "range_activated" in kinds
+    assert "seal_legacy" in kinds and "tail_acked" in kinds
     with new.client() as c:
         kinds = [e["kind"] for e in c.get("/api/events").json()["events"]]
     assert "tail_accepted" in kinds
